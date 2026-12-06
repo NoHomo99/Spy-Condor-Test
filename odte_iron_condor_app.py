@@ -31,7 +31,9 @@ slip = st.sidebar.number_input("Entry slippage ($/share)", value=0.03, step=0.01
 comm = st.sidebar.number_input("Commission ($/contract/leg)", value=0.65, step=0.05)
 st.sidebar.subheader("Exit")
 use_stop = st.sidebar.checkbox("Stop out when a short strike is touched", value=False)
-stop_mult = st.sidebar.number_input("Stop loss (x credit)", value=1.5, min_value=0.5, step=0.25)
+stop_frac = st.sidebar.number_input("Spread value at touch (fraction of wing width)", value=0.5,
+                                    min_value=0.1, max_value=1.0, step=0.05)
+stop_slip = st.sidebar.number_input("Stop exit slippage ($/share)", value=0.10, min_value=0.0, step=0.05)
 st.sidebar.subheader("Gates (block entries when off)")
 vix_lo = st.sidebar.number_input("VIX open at least", value=12.0, step=1.0)
 vix_hi = st.sidebar.number_input("VIX open at most", value=35.0, step=1.0)
@@ -102,7 +104,8 @@ def simulate(df, k, w, ok, iv_m=None, sl=None):
     settle = credit - np.clip(kp - c, 0, w) - np.clip(c - kc, 0, w)
     touched = (df.high.values >= kc) | (df.low.values <= kp)
     stopped = touched & use_stop
-    stop_pnl = np.maximum(-stop_mult * credit, -(w - credit))
+    # Stop fills when the breached spread is worth ~stop_frac of its width, plus exit slippage.
+    stop_pnl = np.maximum(credit - stop_frac * w - stop_slip, -(w - credit))
     pnl_sh = np.where(stopped, stop_pnl, settle)
     fees = comm * 4 * (1 + stopped.astype(int))
     pnl = (pnl_sh * 100 - fees) * contracts
@@ -308,6 +311,7 @@ if len(rec):
 st.caption(
     "Research tool, not financial advice. MODEL ASSUMPTIONS: entry at the SPY open, hold to the close; credits are "
     "Black-Scholes priced from the VIX open (x your IV multiplier, plus put skew), not real quotes; the stop "
-    "triggers on any intraday touch of a short strike and fills at your stop level with no gap slippage; "
+    "triggers on any intraday touch of a short strike (even if price later recovers) and exits at a fixed fraction "
+    "of the wing width plus slippage, since daily bars can't show the true spread value at the touch; "
     "daily SPY expirations only existed from 2022, so earlier years are hypothetical. Data: Yahoo Finance."
 )
