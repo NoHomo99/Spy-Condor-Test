@@ -85,15 +85,18 @@ def bs(S, K, sig, call):
     return K * ncdf(-d2) - S * ncdf(-d1)
 
 
-def simulate(df, k, w, ok):
-    """Per-day iron condor result. pnl is NaN on days with no trade."""
+def simulate(df, k, w, ok, iv_m=None, sl=None):
+    """Per-day iron condor result. pnl is NaN on days with no trade.
+    Strikes come from VIX itself; iv_m only changes the option prices (credit)."""
+    iv_m = iv_mult if iv_m is None else iv_m
+    sl = slip if sl is None else sl
     S = df.open.values
-    iv = df.vix_o.values / 100 * iv_mult
-    sd = S * iv * math.sqrt(T)
+    sd = S * df.vix_o.values / 100 * math.sqrt(T)
     kc, kp = np.round(S + k * sd), np.round(S - k * sd)
+    iv = df.vix_o.values / 100 * iv_m
     piv = iv * (1 + skew / 100)
     credit = (bs(S, kp, piv, False) - bs(S, kp - w, piv, False)
-              + bs(S, kc, iv, True) - bs(S, kc + w, iv, True)) - slip
+              + bs(S, kc, iv, True) - bs(S, kc + w, iv, True)) - sl
     trade = ok.values & (credit >= min_credit) & (credit < w)
     c = df.close.values
     settle = credit - np.clip(kp - c, 0, w) - np.clip(c - kc, 0, w)
@@ -129,7 +132,7 @@ def stats(pnl, name, touched=None):
 # ---------------- Indicators and gates ----------------
 d["prev_close"] = d.close.shift(1)
 d["gap"] = d.open / d.prev_close - 1
-d["sd0"] = d.vix_o / 100 * iv_mult * math.sqrt(T)  # expected 1-day move as a fraction
+d["sd0"] = d.vix_o / 100 * math.sqrt(T)  # expected 1-day move as a fraction
 d["sma200"] = d.close.shift(1).rolling(200).mean()
 d["ts"] = d.v9_o / d.vix_o
 d = d.iloc[200:]
@@ -240,6 +243,54 @@ thin = sum(1 for v in grid.values() if v[0] < 100)
 st.write(f"{pos} of {len(grid)} nearby settings have positive total P&L. "
          f"{thin} cells have fewer than 100 trades, so read those loosely.")
 st.caption("Centered on your sidebar settings. An edge that only appears in one cell is likely overfit.")
+
+# ---------------- Breakeven sweep ----------------
+st.subheader("Breakeven sweep (IV multiplier x slippage)")
+st.caption("Same strikes and gates as your settings; only the option prices change. Lower IV multiplier = you collect "
+           "less credit than VIX implies. Where avg $/trade crosses zero is how much pricing cushion the edge has.")
+mults = [1.2, 1.1, 1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4]
+slips = sorted({round(float(slip), 2), 0.05, 0.10, 0.15})
+sw = {}
+for m_ in mults:
+    for s_ in slips:
+        r_ = simulate(d, k_mult, width, ok, iv_m=m_, sl=s_).pnl.dropna()
+        sw[(m_, s_)] = (len(r_), (r_ > 0).mean() * 100 if len(r_) else np.nan,
+                        r_.mean() if len(r_) else np.nan, r_.sum() if len(r_) else np.nan)
+
+
+def sweep_df(i):
+    return pd.DataFrame([[sw[(m_, s_)][i] for s_ in slips] for m_ in mults],
+                        index=[f"IV x{m_:g}" for m_ in mults],
+                        columns=[f"slip ${s_:.2f}" for s_ in slips]).round(1)
+
+
+stabs = st.tabs(["Avg $/trade", "Total $", "Win %", "Trades"])
+for tb, i in zip(stabs, [2, 3, 1, 0]):
+    tb.dataframe(sweep_df(i), use_container_width=True)
+
+
+def breakeven(s_):
+    pts = [(m_, sw[(m_, s_)][2]) for m_ in mults if not np.isnan(sw[(m_, s_)][2])]
+    for (m1, a1), (m2, a2) in zip(pts, pts[1:]):
+        if a1 > 0 >= a2:
+            return m1 + (m2 - m1) * a1 / (a1 - a2)
+    return None
+
+
+lines = []
+for s_ in slips:
+    be = breakeven(s_)
+    avgs = [sw[(m_, s_)][2] for m_ in mults if not np.isnan(sw[(m_, s_)][2])]
+    if be is not None:
+        txt = f"breaks even near IV x{be:.2f}"
+    elif avgs and all(a > 0 for a in avgs):
+        txt = "positive at every multiplier tested"
+    else:
+        txt = "negative at every multiplier tested"
+    lines.append(f"slip ${s_:.2f}: {txt}")
+st.write("  \n".join(lines))
+st.caption("Trade counts shrink at low multipliers because the min-credit filter skips thin-credit days, so check the "
+           "Trades tab before trusting a cell.")
 
 # ---------------- Recent trades ----------------
 rec = res[res.pnl.notna()].tail(12).iloc[::-1]
